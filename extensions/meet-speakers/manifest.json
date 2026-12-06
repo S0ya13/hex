@@ -3,13 +3,27 @@
   "name": "Hex Meet speakers",
   "version": "0.1.0",
   "description": "Tells Hex who speaks in a Google Meet call, so meeting transcripts name remote speakers.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtc1Ja87vS9/N3kzKzs5oD9Ktzv9geSj4A9hZNQRaR2iL2/CPrOC99jCUMhSZjqufU6rMOkc5SkNFunU8O78OY0TlPzAx4E22d9iuJh/shOS+Y/Z27uCXMwreM/Ug9wxdr1roqodu6fhIwBOCgdVruCUDkM+0ovRy0qH27D/VDDJum3nYpS+4HhLxvWIQireP+vfGX/dDnABy0xSYsJ7CbiC4OOsLYKVZJZCpLBWVHdO72EzrM8bzrlLmR5xJiNOCMHIYU8XDHyqZ6pd5xF2b/8PxO+3F5cjYRtTQ5W411cXnMu7mswQgo/Yx3ti4t8htgBWgjEz26iKlNZT7m20nDQIDAQAB",
-  "permissions": ["nativeMessaging"],
-  "background": { "service_worker": "background.js" },
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
-      "matches": ["https://meet.google.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]
