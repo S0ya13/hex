@@ -82,6 +82,8 @@ mod retention;
 pub(crate) mod runtime;
 pub(crate) mod seen_calls;
 mod speakers;
+#[cfg(target_os = "macos")]
+pub(crate) use speakers::meet_bridge;
 pub(crate) mod sweep;
 mod transcript;
 mod turn;

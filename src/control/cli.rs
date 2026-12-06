@@ -214,6 +214,11 @@ pub enum ControlCli {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Chromium native messaging host for the Google Meet speakers
+    /// extension (extensions/meet-speakers).
+    #[cfg(target_os = "macos")]
+    #[command(name = "meet-bridge", hide = true)]
+    MeetBridge,
     /// Print Hex's recent log lines; works without Hex running.
     Logs {
         /// Read process.log (Rust and native diagnostics) instead of the
@@ -569,6 +574,8 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
         ControlCli::History(args) => report(crate::control::transcript_cli::history(&args)),
         ControlCli::Meetings { command } => meetings(command),
         ControlCli::Mcp { meetings_dir } => report(mcp(meetings_dir)),
+        #[cfg(target_os = "macos")]
+        ControlCli::MeetBridge => report(crate::meeting::meet_bridge::run()),
         ControlCli::Commands { command } => report(match command {
             CommandsCommand::Init => crate::personal_commands::initialize_workspace()
                 .map(|workspace| println!("{}", workspace.display())),

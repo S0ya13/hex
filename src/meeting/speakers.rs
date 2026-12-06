@@ -48,6 +48,8 @@ mod floor;
 mod handoff;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod meet;
+#[cfg(target_os = "macos")]
+pub(crate) mod meet_bridge;
 mod model;
 mod names;
 mod naming;

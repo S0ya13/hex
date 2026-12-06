@@ -278,11 +278,22 @@ mod live {
                     };
                     (POLL_MS, AppWindows::of_web_app(bundle_id, find, LOOK))
                 };
+                // On macOS, Meet tiles the browser extension sent stand in
+                // for a look while they are fresh (Helium's pages are not
+                // in its Accessibility tree).
+                #[cfg(target_os = "macos")]
+                let from_extension = matches!(app, CallApp::Site(_));
                 read_every(
                     pace_ms,
                     &directory,
                     adapter,
-                    || windows.snapshot(),
+                    || {
+                        #[cfg(target_os = "macos")]
+                        if from_extension && let Some(look) = super::super::meet_bridge::fresh() {
+                            return look;
+                        }
+                        windows.snapshot()
+                    },
                     &mut clock,
                     &transitions,
                 );
