@@ -308,11 +308,18 @@ pub(super) fn frontmost(application: &CfObject) -> Option<bool> {
     boolean(value.0)
 }
 
-/// Asks a Chromium or Electron app to build its web accessibility tree
-/// (`AXManualAccessibility`). The app keeps it on until it quits. Returns
-/// whether the app took the request.
+/// Asks a Chromium or Electron app to build its web accessibility tree:
+/// `AXManualAccessibility`, which Electron takes, or else
+/// `AXEnhancedUserInterface`, the switch VoiceOver sets and the one
+/// Chromium browsers (Chrome, Helium) honor. The app keeps it on until it
+/// quits. Returns whether the app took the request.
 pub(super) fn request_web_accessibility(application: &CfObject) -> bool {
-    let Some(attribute) = cf_string_literal(c"AXManualAccessibility").map(CfObject) else {
+    set_true(application, c"AXManualAccessibility")
+        || set_true(application, c"AXEnhancedUserInterface")
+}
+
+fn set_true(application: &CfObject, name: &CStr) -> bool {
+    let Some(attribute) = cf_string_literal(name).map(CfObject) else {
         return false;
     };
     // SAFETY: a live application element, a CFString name, and the shared
