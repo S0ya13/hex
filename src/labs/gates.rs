@@ -88,10 +88,10 @@ pub fn meeting_radar_terms() -> Vec<String> {
 }
 
 /// Labs › Google Meet speaker names: while a meeting records a
-/// call in a browser, read the installed Google Meet app's window for who is
-/// speaking (Windows; read where the speaker reader starts and at each of
-/// its looks).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// call in a browser, read Google Meet for who is speaking: the installed
+/// Meet app's window on Windows, the browser's windows on macOS (read where
+/// the speaker reader starts and at each of its looks).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn meet_app_speaker_names() -> bool {
     feature_on(Feature::MeetAppSpeakerNames)
 }

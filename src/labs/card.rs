@@ -429,7 +429,7 @@ impl Feature {
                 "Add Rise and fall to Sounds: a rising start and a lower, falling stop"
             }
             Self::MeetAppSpeakerNames => {
-                "Name remote speakers in calls you take in the installed Google Meet app, from who its window shows speaking"
+                "Name remote speakers in Google Meet calls, from who the Meet window shows speaking"
             }
             Self::KeepBluetoothMicWarm => {
                 "Keep a Bluetooth headset's microphone open between dictations so recording starts right away. Headset audio stays in call quality while it's open."

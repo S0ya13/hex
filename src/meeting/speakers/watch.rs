@@ -328,12 +328,12 @@ mod live {
     }
 
     /// The call app read while the app with this bundle id holds the
-    /// microphone, when Hex has an adapter for it. A browser is read as the
-    /// Google Meet app it may have installed only on Windows, while Labs ›
-    /// Google Meet speaker names is on.
+    /// microphone, when Hex has an adapter for it. A browser is read as
+    /// Google Meet only while Labs › Google Meet speaker names is on: on
+    /// Windows its installed Meet app's window, on macOS its own windows.
     pub(super) fn readable(bundle_id: &str) -> Option<Readable> {
         let bundle_id = crate::microphone_activity::canonical_bundle_id_for(bundle_id, None)?;
-        let meet_app = cfg!(target_os = "windows") && crate::labs::meet_app_speaker_names();
+        let meet_app = crate::labs::meet_app_speaker_names();
         let (app, adapter) = call_app_in(bundle_id, meet_app)?;
         Some(Readable {
             bundle_id,

@@ -4,8 +4,8 @@
 //! canonical bundle id, a call on a web page by the page's host. Reading
 //! another app is one line in [`ADAPTERS`]. Each app's adapter is written
 //! against a live read of that app's own windows: Slack's desktop app, and
-//! on Windows the installed Google Meet app (Labs › Google Meet speaker
-//! names).
+//! Google Meet (Labs › Google Meet speaker names): on Windows the installed
+//! Meet app, on macOS the Chromium browser it runs in.
 
 use super::adapter::CallAppAdapter;
 use super::{meet, slack};
@@ -32,18 +32,23 @@ pub fn adapter_for(app: CallApp<'_>) -> Option<&'static dyn CallAppAdapter> {
     registered(ADAPTERS, app)
 }
 
-/// The Chromium browsers, by canonical bundle id, that install web apps such
-/// as Google Meet in windows of their own.
+/// The Chromium browsers, by canonical bundle id, whose windows show Google
+/// Meet: an installed Meet app's window of its own on Windows, a tab on
+/// macOS.
 const CHROMIUM_BROWSERS: &[&str] = &[
     "com.google.Chrome",
     "com.microsoft.edgemac",
     "com.brave.Browser",
+    "company.thebrowser.Browser",
+    "company.thebrowser.dia",
+    "com.vivaldi.Vivaldi",
+    "net.imput.helium",
 ];
 
 /// The call app Hex reads while the app with canonical id `bundle_id` holds
 /// the microphone, and its adapter: the app itself when Hex can read it, or
-/// else, for a Chromium browser while `meet_app` is on, the Google Meet app it may
-/// have installed. Nothing when neither can be read.
+/// else, for a Chromium browser while `meet_app` is on, Google Meet in it.
+/// Nothing when neither can be read.
 pub fn call_app_in(
     bundle_id: &'static str,
     meet_app: bool,

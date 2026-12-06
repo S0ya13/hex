@@ -706,8 +706,8 @@ fn rows(ui: &Ui) -> Vec<Row> {
             // macOS's Meetings settings draw the Calendars row's bulk button.
             rows.push(row(Feature::CalendarSelectAll, Some(&CALENDAR)));
         }
-        // Windows' UI Automation reader finds the Google Meet app's window.
-        if caps.os == super::platform::Os::Windows && caps.meeting_speaker_names {
+        // Windows reads the Google Meet app's window, macOS the browser's.
+        if caps.os != super::platform::Os::Linux && caps.meeting_speaker_names {
             rows.push(row(Feature::MeetAppSpeakerNames, None));
         }
         // macOS and Windows place a capsule on a native display; a native

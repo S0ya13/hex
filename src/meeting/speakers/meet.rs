@@ -1,9 +1,10 @@
 //! Google Meet calls, as the installed Google Meet app shows them on Windows
-//! (Labs › Google Meet speaker names).
+//! and a Chromium browser's Meet tab shows them on macOS (Labs › Google
+//! Meet speaker names).
 //!
 //! The app is Chrome showing `meet.google.com` in a window of its own, so
-//! its call is a web page, and what UI Automation says of the page is the
-//! page's own markup. Meet gives its elements no DOM ids, only class names
+//! its call is a web page, and what UI Automation (or, on macOS,
+//! Accessibility) says of the page is the page's own markup. Meet gives its elements no DOM ids, only class names
 //! its build obfuscates, so everything here is read from those classes and
 //! the page's shape:
 //!

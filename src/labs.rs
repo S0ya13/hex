@@ -854,17 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn the_meet_app_speaker_names_lab_is_a_windows_meetings_lab_off_by_default() {
+    fn the_meet_app_speaker_names_lab_is_a_macos_and_windows_meetings_lab_off_by_default() {
         let feature = Feature::MeetAppSpeakerNames;
         assert_eq!(feature.name(), "meet-app-speaker-names");
         assert_eq!(feature.settings_key(), "labs.meet_app_speaker_names");
         assert_eq!(feature.title(), "Google Meet speaker names");
         assert_eq!(feature.group(), Group::Meetings);
         assert_eq!(feature.audience(), Audience::Everyone);
-        assert_eq!(feature.oses(), &[Os::Windows]);
+        assert_eq!(feature.oses(), &[Os::Macos, Os::Windows]);
         assert_eq!(feature.added(), 20261203);
         assert!(!feature.on(&AppSettings::default()));
-        assert_eq!(feature.on_this_os(), cfg!(target_os = "windows"));
+        assert_eq!(
+            feature.on_this_os(),
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
         assert_eq!(Feature::from_name("meet-app-speaker-names"), Some(feature));
     }
 

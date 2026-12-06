@@ -300,10 +300,10 @@ pub struct LabsSettings {
     /// meeting records; the recording icon and the timer inside the menu stay
     /// (macOS; Labs › Hide meeting timer in menu bar).
     pub hide_meeting_menu_bar_timer: bool,
-    /// While a meeting records a call in the installed Google Meet app, Hex
-    /// reads who the app's window shows speaking, as Speaker names does for
-    /// Slack, and names remote speakers (Windows; Labs › Google Meet
-    /// speaker names).
+    /// While a meeting records a Google Meet call (the installed app on
+    /// Windows, a Chromium browser on macOS), Hex reads who the Meet window
+    /// shows speaking, as Speaker names does for Slack, and names remote
+    /// speakers (macOS, Windows; Labs › Google Meet speaker names).
     pub meet_app_speaker_names: bool,
     /// The local API names the meeting being recorded in `hex status` and
     /// streams its start, stop, transcribing, discard, and failure on
