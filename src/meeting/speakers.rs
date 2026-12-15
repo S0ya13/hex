@@ -52,7 +52,6 @@ pub(crate) mod meet_bridge;
 mod model;
 mod names;
 mod naming;
-pub(super) use naming::CarryoverScope;
 mod prepared;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod reader;
@@ -65,7 +64,7 @@ mod voiceprints;
 mod watch;
 
 pub(super) use naming::{
-    LiveNames, LiveTable, kick_diarization_model_if_enabled, name_transcript_timed,
+    LiveCarryover, LiveNames, LiveTable, kick_diarization_model_if_enabled, name_transcript_timed,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) use watch::SpeakerReader;
