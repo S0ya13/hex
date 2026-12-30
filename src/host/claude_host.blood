@@ -1,0 +1,26 @@
+/// Host-boundary spawn of the Claude Code CLI for dictation cleanup.
+namespace hex
+
+/// Runs `/usr/bin/env args…` with the prompt still to be written to stdin. The
+/// child inherits the app's environment (the CLI needs `HOME` and `USER` to reach
+/// its login), and its stderr is dropped.
+priv fn host_spawn_claude(move args: Vec<str>, cwd: str) -> Option<std.sys.IoChild>
+    needs { std.sys.Process }
+{
+    if !std.os.macos() && !std.os.linux() { return .None }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}

@@ -334,6 +334,19 @@ pub fn DictationMachine.commit_transcript(mut m: DictationMachine, pending: Pend
     reset_to_idle(mut m, mut cmds, .Some(.Done))
 }
 
+/// Parks a finished transcript in `Finalizing` while the host rewrites it: later recognizer
+/// results are ignored, the watchdog is off (the rewrite has its own deadline), and
+/// `CancelRequested` still discards it.
+pub fn DictationMachine.hold_for_rewrite(mut m: DictationMachine, mut cmds: Vec<Command>) {
+    m.phase = .Finalizing
+    m.stream_started = false
+    m.waiting_offline = false
+    m.speculative_in_flight = false
+    m.speculative_ready = false
+    m.finalize_deadline_ns = 0
+    cmds.push(.SetHud { mode: .Processing, live_text: m.live_text.clone() })
+}
+
 priv fn enter_finalizing(mut m: DictationMachine, t_ns: u64, mut cmds: Vec<Command>) {
     cmds.push(.StopCapture { gen: m.gen })
     if !m.heard_signal && m.max_peak < m.cfg.min_peak_level {

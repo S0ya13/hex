@@ -1,0 +1,67 @@
+/// Profile selection, prompt and answer parsing for the Claude CLI cleanup.
+namespace hex
+
+priv const CLT_SETTINGS: str = r#"{
+  "labs": {"skip_short_rewrites": true},
+  "vocabulary": [{"term": "Blood", "sounds_like": ["blad"]}, {"term": "Haiku", "sounds_like": []}],
+  "dictation_processing": {
+    "default_mode": {"name": "Global", "post_processing": {"enabled": true, "model": "claude-agent/haiku", "variant": "low", "prompt": "Tidy it.", "deadline_seconds": 20, "skip_under_words": 4}},
+    "modes": [
+      {"name": "Mail", "browser_hosts": ["mail.example.com"], "post_processing": {"enabled": true, "model": "claude-agent/sonnet", "prompt": "Write an email."}},
+      {"name": "Raw", "applications": ["com.example.term"], "post_processing": {"enabled": false, "model": "claude-agent/haiku", "prompt": "x"}},
+      {"name": "Other", "applications": ["com.example.other"], "post_processing": {"enabled": true, "model": "openai/gpt", "prompt": "x"}}
+    ]
+  }
+}"#
+
+test "claude profile follows the saved website and app modes, else the default" {
+    let global = claude_profile(CLT_SETTINGS, DictationModeTarget { bundle: "com.example.editor", name: "Editor", url: "" })
+    assert global is .Some(g) && g.model == "haiku" && g.effort == "low" && g.prompt == "Tidy it."
+    assert global is .Some(g2) && g2.deadline_ms == 20_000 && g2.skip_under_words == 4
+    let mail = claude_profile(CLT_SETTINGS, DictationModeTarget { bundle: "com.example.browser", name: "Browser", url: "https://mail.example.com/inbox" })
+    assert mail is .Some(m) && m.model == "sonnet" && m.effort == "" && m.deadline_ms == 30_000 && m.skip_under_words == 0
+    assert claude_profile(CLT_SETTINGS, DictationModeTarget { bundle: "com.example.term", name: "Term", url: "" }) is .None
+    assert claude_profile(CLT_SETTINGS, DictationModeTarget { bundle: "com.example.other", name: "Other", url: "" }) is .None
+    assert claude_profile("{}", DictationModeTarget { bundle: "com.example.editor", name: "Editor", url: "" }) is .None
+    assert claude_wants_url(CLT_SETTINGS)
+    assert !claude_wants_url("{}")
+}
+
+test "short and numbers-only dictations paste as heard" {
+    assert claude_word_count("") == 0
+    assert claude_word_count("Sounds good — thanks.") == 3
+    assert claude_word_count("Привет, это проверка") == 3
+    assert claude_word_count("我们明天开会") == 6
+    let profile = ClaudeProfile { model: "haiku", skip_under_words: 4 }
+    assert claude_skips(CLT_SETTINGS, profile, "Sounds good.")
+    assert !claude_skips(CLT_SETTINGS, profile, "this one is long enough")
+    assert !claude_skips("{}", profile, "Sounds good.")
+    assert claude_skips(CLT_SETTINGS, ClaudeProfile { model: "haiku" }, "13 55.")
+}
+
+test "prompt carries the profile, vocabulary, context and transcript" {
+    let profile = ClaudeProfile { model: "haiku", prompt: "Tidy it." }
+    let prompt = claude_prompt(CLT_SETTINGS, profile, "Editor", "https://mail.example.com/x", "hello there")
+    assert prompt.starts_with("You transform dictated speech")
+    assert prompt.contains("Profile instructions:\nTidy it.\n\n")
+    assert prompt.contains("Blood (may be transcribed as blad); Haiku\n\n")
+    assert prompt.contains("Foreground application: Editor\nBrowser host: mail.example.com\n\n")
+    assert prompt.ends_with("<transcript>\nhello there\n</transcript>")
+    assert claude_prompt("{}", profile, "", "", "x").contains("Foreground application: unknown\nBrowser host: none")
+}
+
+test "low effort turns thinking off and the model is passed through" {
+    let low = claude_env_args("/bin/claude", ClaudeProfile { model: "haiku", effort: "low" })
+    assert low.contains("MAX_THINKING_TOKENS=0") && low.contains("--effort") && low.contains("haiku")
+    assert low.contains("/bin/claude") && low.contains("--safe-mode")
+    let plain = claude_env_args("/bin/claude", ClaudeProfile { model: "sonnet" })
+    assert !plain.contains("MAX_THINKING_TOKENS=0") && !plain.contains("--effort")
+}
+
+test "only a successful non-empty answer replaces the transcript" {
+    assert claude_answer(r#"{"is_error":false,"result":" Hello. "}"#) == .Some("Hello.")
+    assert claude_answer(r#"{"is_error":true,"result":"Not logged in"}"#) is .None
+    assert claude_answer(r#"{"is_error":false,"result":""}"#) is .None
+    assert claude_answer("Error: something") is .None
+    assert claude_answer("") is .None
+}

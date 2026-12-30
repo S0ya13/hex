@@ -1,0 +1,121 @@
+/// The live rewrite step against a fake `claude` script: paste after the answer,
+/// cancel, and fall back to the transcript.
+namespace hex
+
+priv const CLR_SETTINGS: str = r#"{"dictation_processing":{"default_mode":{"name":"Global","post_processing":{"enabled":true,"model":"claude-agent/haiku","variant":"low","prompt":"Tidy it.","deadline_seconds":20}}}}"#
+
+priv fn clr_write_cli(dir: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let path = "${dir}/claude"
+    std.sys.write_text(path, "#!/bin/sh\ncat > /dev/null\n${body}\n")?
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path)
+    let _ = std.sys.Process.run(chmod)?
+    std.sys.write_text("${dir}/settings.json", CLR_SETTINGS)?
+    path
+}
+
+priv fn clr_app(mut db: bsqlite.Database, dir: str, cli: str) -> LiveRuntime
+    needs { hex_host.AsrHost, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    let app = tx_new_finalizing_app(mut db, dir, "um hello there")
+    app.settings.app_modes_enabled = false
+    app.settings.commands_enabled = false
+    app.settings.hex_data_dir = dir.clone()
+    app.claude.cli = cli.clone()
+    app.claude.probed = true
+    app
+}
+
+priv fn clr_heard(mut app: LiveRuntime, mut db: bsqlite.Database, mut pb: PasteBoard)
+    needs { ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, std.sys.Fs, std.sys.Stdio }
+{
+    let followups: Vec<Event> = []
+    let ev = Event.OfflineFinished { gen: 1, text: "hello there", ok: true, t_ns: 800 * NS_PER_MS }
+    step_live_commands(mut app, ev, 800 * NS_PER_MS, mut db, mut followups, mut pb)
+}
+
+/// Polls like the run loop until the answer's `Tick` arrives, then applies it.
+priv fn clr_finish(mut app: LiveRuntime, mut db: bsqlite.Database, mut pb: PasteBoard)
+    needs { ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+{
+    let child: Option<std.sys.IoChild> = .None
+    let events: Vec<Event> = []
+    let tries: u64 = 0
+    while events.len() == 0 && tries < 500 {
+        child = poll_claude_rewrite(mut app, move child, (900 + tries * 10) * NS_PER_MS, mut events)
+        std.sys.Clock.sleep(std.time.millis(10))
+        tries += 1
+    }
+    claude_rewrite_abort(move child)
+    let followups: Vec<Event> = []
+    for ev in events {
+        step_live_commands(mut app, ev, 900 * NS_PER_MS, mut db, mut followups, mut pb)
+    }
+}
+
+test "the paste waits for the rewrite and history keeps both texts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.CleanupHost, hex_host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let cli = clr_write_cli(tmp.path(), r##"printf '{"is_error":false,"result":"Hello there."}'"##)?
+        let app = clr_app(mut db, tmp.path(), cli)
+        let pb = pb_memory("orig")
+
+        clr_heard(mut app, mut db, mut pb)
+        assert app.machine.phase == .Finalizing && app.claude.job is .Some(_)
+        assert pb.mem.pastes.len() == 0
+
+        clr_finish(mut app, mut db, mut pb)
+        assert app.machine.phase == .Idle && app.claude.job is .None
+        assert pb.mem.pastes.len() == 1 && pb.mem.pastes[0] == "Hello there."
+        let rows = history_recent(mut db, 10)?
+        assert rows.len() == 1 && rows[0].final_text == "Hello there." && rows[0].raw_text == "um hello there"
+    }
+}
+
+test "a failed rewrite pastes the transcript as dictated" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.CleanupHost, hex_host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let cli = clr_write_cli(tmp.path(), r##"printf '{"is_error":true,"result":"Not logged in"}'; exit 1"##)?
+        let app = clr_app(mut db, tmp.path(), cli)
+        let pb = pb_memory("orig")
+
+        clr_heard(mut app, mut db, mut pb)
+        clr_finish(mut app, mut db, mut pb)
+        assert app.machine.phase == .Idle
+        assert pb.mem.pastes.len() == 1 && pb.mem.pastes[0] == "Hello there"
+    }
+}
+
+test "cancelling during the rewrite pastes nothing and drops the child" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.CleanupHost, hex_host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let cli = clr_write_cli(tmp.path(), "sleep 20")?
+        let app = clr_app(mut db, tmp.path(), cli)
+        let pb = pb_memory("orig")
+
+        clr_heard(mut app, mut db, mut pb)
+        let events: Vec<Event> = []
+        let child = poll_claude_rewrite(mut app, .None, 820 * NS_PER_MS, mut events)
+        assert child is .Some(_)
+
+        let followups: Vec<Event> = []
+        step_live_commands(mut app, .CancelRequested { t_ns: 850 * NS_PER_MS }, 850 * NS_PER_MS, mut db, mut followups, mut pb)
+        let left = poll_claude_rewrite(mut app, move child, 860 * NS_PER_MS, mut events)
+        assert left is .None && app.claude.job is .None
+        claude_rewrite_abort(move left)
+        assert app.machine.phase == .Idle && pb.mem.pastes.len() == 0 && events.len() == 0
+    }
+}

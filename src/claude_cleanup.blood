@@ -1,0 +1,215 @@
+/// Dictation cleanup through the Claude Code CLI, configured by Hex 3's per-mode
+/// `post_processing` (read-only). Pure parsing, prompt and argument building; the
+/// live loop owns the child process.
+namespace hex
+
+priv const CLAUDE_PROTOCOL_PROMPT: str = "You transform dictated speech into replacement text. Return only the text that should be pasted. Do not add an explanation, label, alternative, or Markdown fence.\n\nNumbers: keep every number the speaker said. Never drop, merge, reorder, round, or reinterpret a number, and never add thousands separators or other formatting to a number that the transcript already writes in digits.\n\nLists: unless the profile instructions say otherwise, when the speaker enumerates items (for example \"point one ... point two ...\", \"first ... second ...\", or \"number one ... number two ...\"), keep every item and write them as a numbered list, one item per line (\"1. ...\", \"2. ...\"), without the spoken cue words."
+
+priv const CLAUDE_SYSTEM_PROMPT: str = "You are a text processor. Follow the instructions in the message and output only what they ask for."
+
+priv struct ClaudeProfile {
+    model: str = ""
+    prompt: str = ""
+    effort: str = ""
+    deadline_ms: u64 = 30_000
+    skip_under_words: u64 = 0
+}
+
+priv fn claude_json_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        .Some(c.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn claude_json_str(c: std.json.Cursor, key: str) -> str {
+    let .Some(v) = claude_json_field(c, key) else { return "" }
+    himp_as_str(v) ?? ""
+}
+
+priv fn claude_json_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let .Some(v) = claude_json_field(c, key) else { return .None }
+    try {
+        let n: u64 = v.as_u64()?
+        .Some(n)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// One saved mode's rewrite, or `.None` without an enabled `claude-agent` model.
+priv fn claude_mode_profile(mode: std.json.Cursor) -> Option<ClaudeProfile> {
+    let .Some(pp) = claude_json_field(mode, "post_processing") else { return .None }
+    let .Some(enabled) = claude_json_field(pp, "enabled") else { return .None }
+    if !(himp_as_bool(enabled) ?? false) { return .None }
+    let model_key = claude_json_str(pp, "model")
+    let model = model_key.strip_prefix("claude-agent/") ?? ""
+    if model.len() == 0 { return .None }
+    let variant = claude_json_str(pp, "variant")
+    let known = variant == "low" || variant == "medium" || variant == "high" || variant == "xhigh" || variant == "max"
+    let seconds = std.num.min<u64>(claude_json_u64(pp, "deadline_seconds") ?? 30, 120)
+    .Some(ClaudeProfile {
+        model: model.clone(),
+        prompt: claude_json_str(pp, "prompt"),
+        effort: if known { variant.clone() } else { "" },
+        deadline_ms: std.num.max<u64>(seconds, 1) * 1_000,
+        skip_under_words: claude_json_u64(pp, "skip_under_words") ?? 0,
+    })
+}
+
+/// The rewrite Hex 3 would run for this target: its matching app or website mode,
+/// else `default_mode`.
+priv fn claude_profile(settings_json: str, target: DictationModeTarget) -> Option<ClaudeProfile> {
+    let preview = parse_hex_settings_json(settings_json)
+    let name = match match_dictation_mode_with_name(preview.modes.view_of(), target.bundle, target.name, target.url) {
+        .Some(idx) => preview.modes[idx].name.clone()
+        .None => ""
+    }
+    let bytes: [u8] = settings_json
+    let .Some(dp) = claude_json_field(std.json.Cursor.new(bytes), "dictation_processing") else { return .None }
+    if name.len() == 0 {
+        let .Some(mode) = claude_json_field(dp, "default_mode") else { return .None }
+        return claude_mode_profile(mode)
+    }
+    let .Some(modes) = claude_json_field(dp, "modes") else { return .None }
+    let cur = modes
+    try {
+        loop {
+            let .Some(mode) = cur.next_elem()? else { break }
+            if claude_json_str(mode, "name").trim() == name { return claude_mode_profile(mode) }
+        }
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    .None
+}
+
+/// True when any saved mode is chosen by website, so the page URL must be read.
+priv fn claude_wants_url(settings_json: str) -> bool {
+    let preview = parse_hex_settings_json(settings_json)
+    for mode in preview.modes {
+        if mode.hosts.len() > 0 { return true }
+    }
+    false
+}
+
+/// Hex 3's word count: Chinese and Japanese characters count one each.
+priv fn claude_word_count(text: str) -> u64 {
+    let words: u64 = 0
+    let in_word = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if dst_is_cjk(std.text.scalar_at(text, i)) {
+            words += 1
+            in_word = false
+        } else if dst_is_ws_byte(b) {
+            in_word = false
+        } else if !in_word && replacement_word_at(text, i) {
+            words += 1
+            in_word = true
+        }
+        i += std.text.scalar_len(b)
+    }
+    words
+}
+
+priv fn claude_has_letters(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) && !(c >= '0' && c <= '9') { return true }
+    }
+    false
+}
+
+/// Numbers-only dictations always paste as heard; short ones do too while Hex 3's
+/// "Paste short dictations fast" lab is on.
+priv fn claude_skips(settings_json: str, profile: ClaudeProfile, text: str) -> bool {
+    if !claude_has_letters(text) { return true }
+    if profile.skip_under_words == 0 || claude_word_count(text) >= profile.skip_under_words { return false }
+    let bytes: [u8] = settings_json
+    let .Some(labs) = claude_json_field(std.json.Cursor.new(bytes), "labs") else { return false }
+    let .Some(flag) = claude_json_field(labs, "skip_short_rewrites") else { return false }
+    himp_as_bool(flag) ?? false
+}
+
+/// One `term (may be transcribed as …)` phrase per saved vocabulary entry.
+priv fn claude_vocabulary_term(entry: std.json.Cursor) -> str {
+    let term = claude_json_str(entry, "term")
+    if term.len() == 0 { return "" }
+    let spellings: Vec<str> = []
+    if claude_json_field(entry, "sounds_like") is .Some(sounds) {
+        let cur = sounds
+        try {
+            loop {
+                let .Some(s) = cur.next_elem()? else { break }
+                if himp_as_str(s) is .Some(v) { spellings.push(v) }
+            }
+        } catch {
+            std.json.Bad { .. } => return term
+        }
+    }
+    if spellings.len() == 0 { return term }
+    "${term} (may be transcribed as ${std.text.join(spellings, ", ")})"
+}
+
+priv fn claude_vocabulary_line(settings_json: str) -> str {
+    let bytes: [u8] = settings_json
+    let .Some(list) = claude_json_field(std.json.Cursor.new(bytes), "vocabulary") else { return "" }
+    let terms: Vec<str> = []
+    let cur = list
+    try {
+        loop {
+            let .Some(entry) = cur.next_elem()? else { break }
+            let term = claude_vocabulary_term(entry)
+            if term.len() > 0 { terms.push(term) }
+        }
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    if terms.len() == 0 { return "" }
+    "Vocabulary (spell these exactly when the speaker means them): ${std.text.join(terms, "; ")}\n\n"
+}
+
+priv fn claude_prompt(settings_json: str, profile: ClaudeProfile, application: str, page_url: str, transcript: str) -> str {
+    let host = canonicalize_url_host(page_url)
+    let shown_host = if host.len() > 0 { host } else { "none" }
+    let shown_app = if application.len() > 0 { application.clone() } else { "unknown" }
+    "${CLAUDE_PROTOCOL_PROMPT}\n\nProfile instructions:\n${profile.prompt}\n\n${claude_vocabulary_line(settings_json)}Foreground application: ${shown_app}\nBrowser host: ${shown_host}\n\nRaw transcript:\n<transcript>\n${transcript}\n</transcript>"
+}
+
+/// Arguments for `/usr/bin/env`: the CLI must use its own login, skip its updater
+/// and telemetry, and not think at all on low effort.
+priv fn claude_env_args(cli: str, profile: ClaudeProfile) -> Vec<str> {
+    let args: Vec<str> = [
+        "-u", "ANTHROPIC_API_KEY", "-u", "ANTHROPIC_AUTH_TOKEN", "-u", "ANTHROPIC_BASE_URL",
+        "-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT",
+        "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    ]
+    if profile.effort == "low" { args.push("MAX_THINKING_TOKENS=0") }
+    args.push(cli.clone())
+    for a in ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--output-format", "json", "--system-prompt"] {
+        args.push(a.clone())
+    }
+    args.push(CLAUDE_SYSTEM_PROMPT.clone())
+    args.push("--model")
+    args.push(profile.model.clone())
+    if profile.effort.len() > 0 {
+        args.push("--effort")
+        args.push(profile.effort.clone())
+    }
+    args
+}
+
+/// The rewritten text from `--output-format json`, or `.None` on any failure.
+priv fn claude_answer(stdout: str) -> Option<str> {
+    let body = stdout.trim()
+    if !json_is_complete_object(body) { return .None }
+    let bytes: [u8] = body
+    let root = std.json.Cursor.new(bytes)
+    let .Some(failed) = claude_json_field(root, "is_error") else { return .None }
+    if himp_as_bool(failed) ?? true { return .None }
+    let text = claude_json_str(root, "result").trim().clone()
+    if text.len() == 0 { return .None }
+    .Some(text)
+}

@@ -239,7 +239,7 @@ priv fn classify_auto_submit(inp: AutoSubmitInputs) -> AutoSubmitKind {
 
 priv fn refresh_dictation_target_url(mut app: LiveRuntime) needs { hex_host.PasteHost } {
     app.hud.target_url = ""
-    app.hud.target_url_tok = if app.settings.app_modes_enabled && app.modes.custom_modes {
+    app.hud.target_url_tok = if (app.settings.app_modes_enabled && app.modes.custom_modes) || app.claude.wants_url {
         host_ax_url_prefetch()
     } else {
         0u64
@@ -248,7 +248,7 @@ priv fn refresh_dictation_target_url(mut app: LiveRuntime) needs { hex_host.Past
 
 /// Freezes the dictation's start-time URL snapshot once so cleanup, transform, and auto-submit agree.
 priv fn latch_dictation_target_url(mut app: LiveRuntime) -> str needs { hex_host.PasteHost } {
-    if !app.settings.app_modes_enabled || !app.modes.custom_modes {
+    if (!app.settings.app_modes_enabled || !app.modes.custom_modes) && !app.claude.wants_url {
         app.hud.target_url_tok = 0
         app.hud.target_url = ""
         return ""
@@ -559,6 +559,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
     let cancel_started = if cancel_partial.len() > 0 { app.machine.started_ns } else { 0u64 }
     let pending: Option<PendingTranscript> = .None
     let cmds = app.machine.step_until_transcript(event, mut pending)
+    live_claude_rewrite(mut app, event, mut pending, mut cmds)
     if cancel_partial.len() > 0 { labs_record_cancelled_if_enabled(mut app, cancel_partial, cancel_app, cancel_started, now_ns, mut db) }
     if app.settings.stop_phrase_enabled && !app.settings.stop_detector.fired && is_hands_free_recording(app) {
         if partial_for_stop is .Some(pt) {

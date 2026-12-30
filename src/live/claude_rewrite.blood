@@ -1,0 +1,209 @@
+/// Parks a finished dictation in `Finalizing` while the Claude CLI rewrites it, then
+/// hands the text back to the normal commit. Any failure pastes it as dictated.
+namespace hex
+
+/// The dictation waiting on a rewrite. The child process stays a local of the run loop.
+priv struct ClaudeRewriteJob {
+    gen: u64
+    raw: str
+    text: str
+    duration_ms: u32
+    page_url: str
+    prompt: str
+    args: Vec<str>
+    timeout_ms: u64
+    started_ns: u64 = 0
+    done: bool = false
+}
+
+priv struct ClaudeRewrite {
+    /// Test override; empty looks in the usual install folders.
+    cli: str = ""
+    probed: bool = false
+    /// A saved mode is chosen by website, so dictations must read the page URL.
+    wants_url: bool = false
+    job: Option<ClaudeRewriteJob> = Option<ClaudeRewriteJob>.None
+}
+
+priv fn claude_cli_path(configured: str, home: str) -> str needs { std.sys.Fs } {
+    if configured.len() > 0 { return configured.clone() }
+    for path in ["${home}/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+        let found = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if found { return path.clone() }
+    }
+    ""
+}
+
+priv fn claude_read_settings(hex_data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if hex_data_dir.len() == 0 { return .None }
+    match read_settings_json_bounded(path_join(hex_data_dir, "settings.json")) {
+        .Ok(raw) => raw
+        .Err(_) => .None
+    }
+}
+
+priv fn live_claude_probe(mut app: LiveRuntime) needs { std.sys.Fs } {
+    app.claude.probed = true
+    if claude_cli_path(app.claude.cli, app.settings.home_dir).len() == 0 { return }
+    if claude_read_settings(live_hex_data_dir(app.settings)) is .Some(json) {
+        app.claude.wants_url = claude_wants_url(json)
+    }
+}
+
+/// Called right after the machine steps: takes a new transcript over for a rewrite,
+/// or gives the rewritten one back on the `Tick` that follows the answer.
+priv fn live_claude_rewrite(mut app: LiveRuntime, event: Event, mut pending: Option<PendingTranscript>, mut cmds: Vec<Command>)
+    needs { std.sys.Fs, hex_host.PasteHost }
+{
+    if pending is .None {
+        if event is Event.Tick { .. } { live_claude_resume(mut app, mut pending) }
+        return
+    }
+    if onboarding_should_capture_paste(app) { return }
+    let cli = claude_cli_path(app.claude.cli, app.settings.home_dir)
+    if cli.len() == 0 { return }
+    let .Some(json) = claude_read_settings(live_hex_data_dir(app.settings)) else { return }
+    let .Some(p) = Option.take(mut pending) else { return }
+    let armed = app.settings.stop_phrase_armed_gen == .Some(app.machine.gen)
+    let phrase: Option<str> = if armed { .Some(app.settings.stop_phrase_armed_text.clone()) } else { .None }
+    let text = stop_phrase_strip_finished(p.text, phrase)
+    let action = live_voice_action(text, app.machine.target_app, app.settings)
+    if !(action is .Dictate { .. }) || text.trim().len() == 0 {
+        pending = .Some(p)
+        return
+    }
+    let page_url = latch_dictation_target_url(mut app)
+    let target = app.machine.target_app.clone()
+    let name = if target.len() == 0 || host_frontmost_bundle() == target { host_frontmost_app_name() } else { "" }
+    let mode_target = DictationModeTarget { bundle: target.clone(), name: name.clone(), url: page_url.clone() }
+    let .Some(profile) = claude_profile(json, mode_target) else {
+        pending = .Some(p)
+        return
+    }
+    let said = text.trim().clone()
+    if claude_skips(json, profile, said) {
+        pending = .Some(p)
+        return
+    }
+    if armed {
+        app.settings.stop_phrase_armed_gen = .None
+        app.settings.stop_phrase_armed_text = ""
+    }
+    let application = if name.len() > 0 { name } else { target.clone() }
+    app.claude.job = .Some(ClaudeRewriteJob {
+        gen: app.machine.gen,
+        raw: p.raw.clone(),
+        text: text.clone(),
+        duration_ms: p.duration_ms,
+        page_url: page_url.clone(),
+        prompt: claude_prompt(json, profile, application, page_url, said),
+        args: claude_env_args(cli, profile),
+        timeout_ms: profile.deadline_ms,
+    })
+    app.machine.hold_for_rewrite(mut cmds)
+    if p.emit_stop_cue { cmds.push(.PlayCue { kind: .Stop }) }
+}
+
+priv fn live_claude_resume(mut app: LiveRuntime, mut pending: Option<PendingTranscript>) {
+    let ready = if app.claude.job is .Some(j) { j.done } else { false }
+    if !ready { return }
+    let .Some(job) = Option.take(mut app.claude.job) else { return }
+    if job.gen != app.machine.gen || !(app.machine.phase is .Finalizing) { return }
+    app.hud.target_url = job.page_url.clone()
+    app.hud.target_url_tok = 0
+    pending = .Some(PendingTranscript { raw: job.raw.clone(), text: job.text.clone(), duration_ms: job.duration_ms, emit_stop_cue: false })
+}
+
+priv fn claude_rewrite_abort(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move child is .Some(ch) { std.sys.IoChild.abort(move ch) }
+}
+
+priv fn claude_start(args: [str], cwd: str, prompt: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    let spawned = host_spawn_claude(move owned, cwd)
+    let .Some(ch) = move spawned else { return .None }
+    let bytes: [u8] = prompt
+    let sent = try {
+        ch.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ch.close_stdin()
+    if sent { return .Some(ch) }
+    std.sys.IoChild.abort(move ch)
+    .None
+}
+
+priv fn claude_collect(move ch: std.sys.IoChild) -> Option<str> needs { std.sys.Process } {
+    try {
+        let out = std.sys.IoChild.close(move ch)?
+        claude_answer(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn claude_job_finish(mut job: ClaudeRewriteJob, answer: Option<str>, now_ns: u64, mut events: Vec<Event>)
+    needs { std.sys.Stdio }
+{
+    let ms = (now_ns - job.started_ns) / NS_PER_MS
+    if answer is .Some(text) {
+        job.text = if job.text.starts_with(" ") { " ${text}" } else { text.clone() }
+        std.sys.Stdio.eprintln("claude cleanup: rewritten in ${ms} ms")
+    } else {
+        std.sys.Stdio.eprintln("warning: claude cleanup failed after ${ms} ms; pasting the transcript as dictated")
+    }
+    job.done = true
+    events.push(Event.Tick { t_ns: now_ns })
+}
+
+/// Starts, polls, times out or drops the rewrite. Returns the child while it runs.
+priv fn poll_claude_rewrite(mut app: LiveRuntime, move child: Option<std.sys.IoChild>, now_ns: u64, mut events: Vec<Event>)
+    -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if !app.claude.probed { live_claude_probe(mut app) }
+    let .Some(job_in) = Option.take(mut app.claude.job) else {
+        claude_rewrite_abort(move child)
+        return .None
+    }
+    let job = job_in
+    if job.gen != app.machine.gen || !(app.machine.phase is .Finalizing) {
+        claude_rewrite_abort(move child)
+        return .None
+    }
+    let running: Option<std.sys.IoChild> = if job.done {
+        claude_rewrite_abort(move child)
+        events.push(Event.Tick { t_ns: now_ns })
+        .None
+    } else if move child is .Some(ch) {
+        let exited = try {
+            ch.wait_within(0)? is .Some(_)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if exited {
+            claude_job_finish(mut job, claude_collect(move ch), now_ns, mut events)
+            .None
+        } else if now_ns >= job.started_ns + job.timeout_ms * NS_PER_MS {
+            std.sys.IoChild.abort(move ch)
+            claude_job_finish(mut job, .None, now_ns, mut events)
+            .None
+        } else {
+            .Some(ch)
+        }
+    } else {
+        job.started_ns = now_ns
+        let cwd = if app.settings.blood_hex_home.len() > 0 { app.settings.blood_hex_home.clone() } else { app.settings.home_dir.clone() }
+        let started = claude_start(job.args.view_of(), cwd, job.prompt)
+        if started is .None { claude_job_finish(mut job, .None, now_ns, mut events) }
+        started
+    }
+    app.claude.job = .Some(job)
+    running
+}
