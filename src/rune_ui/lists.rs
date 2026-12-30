@@ -10,7 +10,9 @@ use rune::{
 };
 
 use super::Ui;
-use super::controls::{ButtonKind, DESCRIPTION, METRICS, Paint, PushSize, pulsing_dot, status_dot};
+use super::controls::{
+    self, ButtonKind, DESCRIPTION, METRICS, Paint, PushSize, pulsing_dot, status_dot,
+};
 use crate::desktop::i18n::tr;
 
 /// A [`list_row`]'s text inset.
@@ -199,7 +201,7 @@ pub(super) fn list_row(
 ) -> El {
     let c = &p.k.c;
     let lines = col()
-        .gap(2.0)
+        .gap(tune!(p, list_gap, 2.0))
         .child(
             row()
                 .key("top")
@@ -208,7 +210,7 @@ pub(super) fn list_row(
                 .child(
                     text(title)
                         .key("title")
-                        .font(p.item_title(selected))
+                        .font(tune!(p, list_font, row_type, p.item_title(selected)))
                         .color(p.text())
                         .grow(1.0)
                         .shrink()
@@ -235,20 +237,27 @@ pub(super) fn list_row(
     };
     // Named by its title and described by its meta line; the texts that
     // show them stay out of the tree.
-    let mut item = item
+    let mut item = pickable!(ListRow, item)
         .key(key)
         .role("listitem")
         .label(title)
         .description(meta)
-        .min_h(METRICS.item_h)
-        .px(LIST_ROW_PX)
-        .py(8.0)
-        .radius(p.k.radius.md)
+        .min_h(tune!(p, list_h, METRICS.item_h))
+        .px(tune!(p, list_px, LIST_ROW_PX))
+        .py(list_padding(p))
+        .radius(tune!(p, list_radius, corner, p.k.radius.md))
         .hover(c.hover);
     if selected {
         item = item.fill(p.selection());
     }
     source_item(select_at_once(item, selected, select), selected)
+}
+
+/// Keep both lines centered as the row gets denser or taller.
+pub(super) fn list_padding(_p: Paint) -> f32 {
+    let height = tune!(_p, list_h, METRICS.item_h);
+    let gap = tune!(_p, list_gap, 2.0);
+    (8.0 + (height - METRICS.item_h - (gap - 2.0)) / 2.0).max(0.0)
 }
 
 /// A quiet message in a list or detail (empty, no matches, failed load).
@@ -340,27 +349,52 @@ pub(super) fn dismissible_error_panel(
         )
 }
 
-/// The list column and the detail beside it, split by a hairline.
+/// The list column and the detail beside it, split by a hairline. Under
+/// refined navigation a full-width top rule caps both columns so the
+/// vertical divider meets it in a T-junction.
 pub(super) fn split(p: Paint, key: &str, width: f32, list: El, detail: El) -> El {
+    let column = col()
+        .key("list-column")
+        .w(width)
+        .h_full()
+        .px(super::controls::page_or_hang(p))
+        .child(list);
+    let rule = el()
+        .key("rule")
+        .w(p.hair)
+        .h_full()
+        .fill(p.k.c.border_weak)
+        .a11y_hidden();
+    if p.refined {
+        return col()
+            .key(key)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(
+                el().key("split-top-rule")
+                    .w_full()
+                    .h(p.hair)
+                    .fill(p.k.c.border_weak)
+                    .a11y_hidden(),
+            )
+            .child(
+                row()
+                    .key("split")
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .child(column)
+                    .child(rule)
+                    .child(detail),
+            );
+    }
     row()
         .key(key)
         .grow(1.0)
         .shrink()
-        .child(
-            col()
-                .key("list-column")
-                .w(width)
-                .h_full()
-                .px(METRICS.edge())
-                .child(list),
-        )
-        .child(
-            el().key("rule")
-                .w(p.hair)
-                .h_full()
-                .fill(p.k.c.border_weak)
-                .a11y_hidden(),
-        )
+        .child(column)
+        .child(rule)
         .child(detail)
 }
 
@@ -721,11 +755,18 @@ pub(super) fn row_button(
         ButtonKind::Secondary => rune_kit::ButtonVariant::Neutral,
         ButtonKind::Danger => rune_kit::ButtonVariant::Danger,
     };
-    rune_kit::Button::new(label)
-        .variant(variant)
-        .on_press(press)
-        .build_small_push(p.k)
-        .key(key)
+    let button = controls::style_primary_button(
+        p,
+        kind,
+        rune_kit::Button::new(label)
+            .variant(variant)
+            .on_press(press),
+    )
+    .build_small_push(p.k)
+    .key(key);
+    #[cfg(hex_live_knobs)]
+    let button = p.action(button, true);
+    button
 }
 
 /// A step's number in a small filled circle: the lead of a numbered row
@@ -770,7 +811,9 @@ pub(super) fn setup_header(p: Paint, glyph: &'static rune::Icon, title: &str, hi
                 .role("heading")
                 .level(1)
                 .font(p.display())
-                .color(p.text()),
+                .color(p.text())
+                .align(rune::Align::Center)
+                .wrap(),
         )
         .child(
             text(hint)
@@ -780,7 +823,8 @@ pub(super) fn setup_header(p: Paint, glyph: &'static rune::Icon, title: &str, hi
                 .color(p.muted())
                 .align(rune::Align::Center)
                 .wrap()
-                .w(METRICS.setup_w),
+                .w_full()
+                .max_w(METRICS.setup_w),
         )
 }
 

@@ -9,9 +9,42 @@
 //! shows. Everything is drawn with `rune-kit`'s components in OpenCode's
 //! design language (`rune-theme-opencode`); see `docs/design-system.md`.
 
+// Keep the shipping expressions at the call sites. Only a local inspector
+// build carries the per-frame overrides.
+macro_rules! tune {
+    ($p:expr, $field:ident, $default:expr) => {{
+        #[cfg(hex_live_knobs)]
+        let value = $p.tuning.and_then(|v| v.$field).unwrap_or($default);
+        #[cfg(not(hex_live_knobs))]
+        let value = $default;
+        value
+    }};
+    ($p:expr, $field:ident, $method:ident, $default:expr) => {{
+        let value = $default;
+        #[cfg(hex_live_knobs)]
+        let value = $p
+            .tuning
+            .and_then(|v| v.$field)
+            .map_or(value, |n| $p.$method(n, value));
+        value
+    }};
+}
+
+// Tag the drawn element itself, without a layout wrapper.
+macro_rules! pickable {
+    ($part:ident, $element:expr) => {{
+        let element = $element;
+        #[cfg(hex_live_knobs)]
+        let element = element.data(crate::rune_ui::knobs::Part::$part);
+        element
+    }};
+}
+
 mod activity;
 mod agent_card;
 mod calls;
+#[cfg(hex_capture)]
+mod capture;
 #[cfg(hex_capture)]
 pub(crate) mod capture_capsule;
 mod compositor;
@@ -35,6 +68,8 @@ mod host;
 mod hotkey_keys;
 mod hud_lab;
 mod icons;
+#[cfg(hex_live_knobs)]
+mod knobs;
 mod labs;
 mod list_detail;
 mod lists;
@@ -66,11 +101,18 @@ mod practice;
 mod scenes;
 #[cfg(hex_capture)]
 mod scrawl;
+#[cfg(all(target_os = "macos", hex_capture))]
+mod screen_recording;
+#[cfg(all(target_os = "macos", hex_capture))]
+pub(crate) mod screenshot_history;
+#[cfg(all(target_os = "macos", hex_capture))]
+pub(crate) mod screenshot_pin;
 #[cfg(hex_capture)]
 pub(crate) mod screenshot_thumbnail;
 mod settings;
 mod shortcut_mode;
 mod shortcut_rule;
+mod shortcuts;
 mod sidebar;
 mod sidebar_update;
 mod sidebar_v2;
@@ -99,13 +141,13 @@ pub(crate) use compositor::WindowCompositor;
 use compositor::release_compositor_resources;
 use controls::{METRICS, Paint};
 use host::{Backend, Request, ShortcutTarget};
-use list_detail::{SCROLL_FADE, SHEET_FADE, faded_body, scroll_body};
+use list_detail::{SCROLL_FADE, SHEET_FADE, faded_body, scroll_body, settings_body};
 use onboarding_kit::live::Page;
 pub(crate) use overlays::{Menu, Modal};
 use scenes::{SCENES, mac_fixture, portal_fixture};
 use settings::Capture;
 pub(crate) use shortcut_rule::shortcut_rules;
-use sidebar::{BuildKind, Pane, pane_header, pane_header_rule, sidebar};
+use sidebar::{BuildKind, Pane, pane_header_rule, sidebar};
 use window_lifecycle::{leave_hidden_pane, on_close, on_visibility};
 
 /// How long typing pauses before a text field's edit is saved.
@@ -181,6 +223,12 @@ pub(crate) fn run_app(
                     Control::Show(pane) => {
                         show(Activation::default());
                         window.update(move |ui, tx| self::show(ui, destination(pane), tx));
+                    }
+                    Control::ShowRemoteDictation => {
+                        show(Activation::default());
+                        window.update(move |ui, tx| {
+                            self::show(ui, Destination::RemoteDictation, tx);
+                        });
                     }
                     Control::Hide => window.close(),
                     Control::OnboardingReset(answer) => {
@@ -299,6 +347,8 @@ pub(crate) enum Destination {
     Settings,
     /// Settings with the transcription picker open.
     Models,
+    /// Settings with Remote dictation settings open.
+    RemoteDictation,
     /// The Meetings pane, with a meeting selected when given.
     Meetings(Option<String>),
     Modes,
@@ -325,7 +375,7 @@ pub(crate) fn destination(pane: Option<crate::control::Pane>) -> Destination {
 /// Shows `destination` in the window (the caller opens it).
 pub(crate) fn show(ui: &mut Ui, destination: Destination, tx: &mut Tx) {
     let pane = match &destination {
-        Destination::Settings | Destination::Models => Pane::General,
+        Destination::Settings | Destination::Models | Destination::RemoteDictation => Pane::General,
         Destination::Meetings(_) => Pane::Meetings,
         Destination::Modes => {
             if crate::labs::Feature::ModesEditor.on(&ui.settings) {
@@ -344,13 +394,13 @@ pub(crate) fn show(ui: &mut Ui, destination: Destination, tx: &mut Tx) {
     }
     match destination {
         Destination::Models => picker::open(ui),
+        Destination::RemoteDictation => picker::remote::open(ui),
         Destination::Meetings(Some(id)) => {
             ui.meetings.view = meetings::View::Recordings;
             ui.meetings.select(id);
         }
         #[cfg(hex_capture)]
         Destination::RoutingRules => {
-            ui.captures.view = scrawl::View::Settings;
             scrawl::routing_rules::open(ui);
         }
         _ => {}
@@ -415,7 +465,7 @@ pub(crate) fn fixed_window() -> rune::WindowOptions {
 
 fn spec() -> AppSpec<Ui> {
     AppSpec {
-        title: "Hex",
+        title: "Hex".into(),
         size: WINDOW_SIZE,
         min_size: Some(MIN_WINDOW_SIZE),
         init: Ui::fixture_base,
@@ -460,6 +510,10 @@ struct ServiceView {
 }
 
 pub(crate) struct Ui {
+    #[cfg(hex_live_knobs)]
+    knobs: rune_knobs::Knobs,
+    #[cfg(hex_live_knobs)]
+    knob_target: Option<knobs::Target>,
     settings: AppSettings,
     /// A test's preferred system language, instead of the host locale.
     #[cfg(test)]
@@ -498,12 +552,16 @@ pub(crate) struct Ui {
     microphones_listing:
         Option<std::sync::mpsc::Receiver<Result<crate::audio::InputDevices, String>>>,
     mic_level: general::MicLevel,
-    /// General's search, while Labs › Settings search is on.
+    /// Settings search in the sidebar and command palette.
     find: find_popover::Find,
+    shortcuts: TextEdit,
     /// The panes whose Advanced fold is open.
     advanced: Vec<Pane>,
     /// The Labs page shows in place of a pane.
     labs_open: bool,
+    /// Capture's collapsible groups (its folds).
+    #[cfg(hex_capture)]
+    capture_folds: capture::Folds,
     /// The Labs store's search, tab, and chip.
     lab_store: labs::Store,
     /// Labs › Screenshots' saves-folder chooser, on the card.
@@ -551,6 +609,7 @@ pub(crate) struct Ui {
     meeting_audio: meetings::audio_source::Listing,
     #[cfg(hex_capture)]
     routing: scrawl::routing_rules::Routing,
+    window_scale: window_lifecycle::WindowScale,
     tour: Option<onboarding::Tour>,
     /// The new first run over the tour (Labs).
     first_run: Option<onboarding_kit::Onboard>,
@@ -604,6 +663,9 @@ impl Ui {
             && crate::linux::session::LinuxSession::detect().is_wayland()
             && !crate::linux::paste::wayland_offers("zwp_input_method_manager_v2");
         #[cfg(target_os = "linux")]
+        let remote_screenshot_unsupported =
+            connect.is_some() && !crate::linux::context::automatic_window_screenshot_supported();
+        #[cfg(target_os = "linux")]
         let compositor_hotkeys = connect.is_some()
             && crate::linux::session::LinuxSession::detect().is_wayland()
             && crate::linux::paste::wayland_offers("xx_hotkey_manager_v1");
@@ -614,6 +676,7 @@ impl Ui {
             ui.platform.paste = paste;
             ui.platform.clipboard_unrestorable = clipboard_unrestorable;
             ui.platform.live_typing_unsupported = live_typing_unsupported;
+            ui.platform.remote_screenshot_unsupported = remote_screenshot_unsupported;
             ui.platform.compositor_hotkeys = compositor_hotkeys;
         }
         // A mouse-button shortcut went back to its default: say so once.
@@ -648,6 +711,10 @@ impl Ui {
             .radar_terms
             .sync(&settings.labs.meeting_radar_terms);
         Self {
+            #[cfg(hex_live_knobs)]
+            knobs: Default::default(),
+            #[cfg(hex_live_knobs)]
+            knob_target: None,
             settings,
             #[cfg(test)]
             preferred_language: None,
@@ -666,8 +733,11 @@ impl Ui {
             microphones_listing: None,
             mic_level: general::MicLevel::default(),
             find: Default::default(),
+            shortcuts: Default::default(),
             advanced: Vec::new(),
             labs_open: false,
+            #[cfg(hex_capture)]
+            capture_folds: capture::Folds::default(),
             lab_store: labs::Store::default(),
             #[cfg(all(target_os = "macos", hex_capture))]
             screenshot_folder: labs::screenshots::FolderChoice::default(),
@@ -700,6 +770,7 @@ impl Ui {
             meeting_audio: meetings::audio_source::Listing::default(),
             #[cfg(hex_capture)]
             routing: scrawl::routing_rules::Routing::default(),
+            window_scale: window_lifecycle::WindowScale::default(),
             tour: None,
             first_run: None,
             platform: platform::PlatformState::new(platform::Capabilities::current()),
@@ -737,7 +808,7 @@ impl Ui {
             Pane::History | Pane::Meetings | Pane::Activity | Pane::Modes | Pane::Output
         );
         #[cfg(hex_capture)]
-        let live_pane = live_pane || self.pane == Pane::Annotate;
+        let live_pane = live_pane || matches!(self.pane, Pane::Annotate | Pane::Capture);
         self.preparing.is_some()
             || self.microphones_listing.is_some()
             || self.platform.login_item.is_none()
@@ -815,9 +886,11 @@ impl Ui {
         true
     }
 
-    /// Meetings turned off forgets its view: turning it back on lists the
-    /// recordings.
+    /// Leave unavailable views when local or external settings change.
     fn settings_changed(&mut self) {
+        if self.pane == Pane::Shortcuts {
+            leave_hidden_pane(self);
+        }
         if !meetings::available(self) {
             self.meetings.view = meetings::View::Recordings;
         }
@@ -1097,6 +1170,7 @@ impl Ui {
         };
         match old {
             Modal::Picker => picker::on_close(self),
+            Modal::RemoteDictation => picker::remote::on_close(self),
             Modal::Explainer => {}
             Modal::SoundSets => sound_sets::on_close(self),
             Modal::Vocabulary => vocabulary::on_close(self),
@@ -1160,7 +1234,7 @@ impl Ui {
             Pane::History => self.history.reload(self.settings.labs.history_stats),
             Pane::HudLab => self.ask(platform::PlatformRequest::ConfigureHud(self.platform.hud)),
             #[cfg(hex_capture)]
-            Pane::Annotate => {
+            Pane::Annotate | Pane::Capture => {
                 self.ask(platform::PlatformRequest::Scrawl(
                     platform::ScrawlRequest::Refresh,
                 ));
@@ -1173,10 +1247,13 @@ impl Ui {
     }
 }
 
-/// Shortcut recording takes every key; Command-1 through 9 open the
-/// sidebar's panes in order; otherwise Escape closes Shortcut mode,
-/// the sound sets sheet, the picker, or the open menu.
+/// Recording and search get first refusal before Command-1 through 9 switch
+/// panes or Escape closes the active sheet, menu or confirmation.
 fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    #[cfg(hex_live_knobs)]
+    if knobs::key(ui, event, tx) {
+        return true;
+    }
     if settings::on_key(ui, event, tx) {
         return true;
     }
@@ -1184,7 +1261,7 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         // The popover's field and modal scope own this key, not pane shortcuts.
         return false;
     }
-    if find_popover::open_key(ui, event, tx) {
+    if find_popover::open_key(ui, event, tx) || shortcuts::on_key(ui, event, tx) {
         return true;
     }
     // Ctrl+Q quits Hex on Linux, as Quit Hex in the sidebar does (#808).
@@ -1194,7 +1271,7 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         ui.quit();
         return true;
     }
-    // ⌘F (Ctrl+F off macOS) searches Labs or General.
+    // Labs keeps ⌘F (Ctrl+F off macOS) local.
     if ui.labs_open && ui.find.local_find_allowed(event) {
         labs::focus_search(ui);
         return true;
@@ -1226,6 +1303,9 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if modal == Modal::RoutingRules && scrawl::routing_rules::close_picker(ui) {
             return true;
         }
+        if modal == Modal::RemoteDictation && picker::remote::close_overlay(ui) {
+            return true;
+        }
         let inner_menu = (modal == Modal::Calls && matches!(ui.open, Some(Menu::Call(_))))
             || (modal == Modal::Picker && ui.open == Some(Menu::Pick("picker-language")));
         if inner_menu {
@@ -1242,37 +1322,10 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             Pane::General => ui.history.cancel_clear(tx),
             Pane::History => ui.history.cancel_delete(tx),
             Pane::Modes => modes::cancel_delete(ui, tx),
-            Pane::Meetings => meetings::cancel_edit(ui),
+            Pane::Meetings => meetings::cancel_edit(ui) || meetings::handle_escape(ui, tx),
             _ => false,
         }
     }
-}
-
-/// Linux and Windows: the listing and a chosen transcript folder, from the
-/// meetings the window keeps itself.
-#[cfg(not(target_os = "macos"))]
-fn local_meetings(ui: &mut Ui) -> bool {
-    let mut changed = false;
-    if ui.pane == Pane::Meetings
-        && meetings::available(ui)
-        && let Some(listed) = ui.meetings.local.meetings()
-    {
-        ui.meetings.adopt(listed);
-        changed = true;
-    }
-    match ui.meetings.local.chosen_folder() {
-        Some(Ok(folder)) => {
-            ui.platform.meeting_folder_error = None;
-            ui.update(|settings| settings.meetings.output_folder = Some(folder));
-            changed = true;
-        }
-        Some(Err(error)) => {
-            ui.platform.meeting_folder_error = Some(error);
-            changed = true;
-        }
-        None => {}
-    }
-    changed
 }
 
 fn setup(ui: &mut Ui, waker: Waker) {
@@ -1324,8 +1377,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     );
     changed |= history::poll(ui);
     #[cfg(hex_capture)]
-    let mut changed = scrawl::poll_list(ui) | changed;
-    #[cfg(all(target_os = "macos", hex_capture))]
+    let mut changed = capture::poll(ui) | changed;
+    #[cfg(hex_capture)]
     {
         changed |= history::unified::poll(ui);
     }
@@ -1346,7 +1399,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed |= ui.modes.poll(ui.live());
     changed |= modes::poll_chooser(ui);
     changed |= model_import::poll(ui);
-    changed |= meetings::poll_import(ui);
+    changed |= meetings::poll(ui, now, tx);
     changed |= meetings::audio_source::poll(ui, clock);
     changed |= vocabulary::poll(ui);
     // Labs › Screenshots' folder chooser, on macOS.
@@ -1354,6 +1407,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     {
         changed |= labs::screenshots::poll(ui);
     }
+    changed |= picker::remote::poll(ui, tx);
     changed |= drop_transcribe::poll(ui);
     changed |= found::poll(ui);
     let login_unknown = ui.platform.login_item.is_none();
@@ -1397,7 +1451,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     if matches!(ui.host, platform::PlatformHost::Local(_)) {
-        changed |= local_meetings(ui);
+        changed |= meetings::local_meetings(ui);
     }
     changed |= ui
         .activity
@@ -1445,6 +1499,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     {
         changed |= scrawl::routing_rules::poll(ui, clock, on_screen);
     }
+    window_lifecycle::sync_window_scale(ui, tx);
     changed | settings::advance_capture(ui, clock, tx)
 }
 
@@ -1452,24 +1507,38 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
 // View
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
+    let text_scale = cx.system_text_scale();
+    cx.zoom(text_scale);
+    ui.window_scale.observe(text_scale, cx.window_size());
     let dark = crate::labs::window_dark(&ui.settings.labs, cx.system_dark());
-    let p = controls::settings_paint(Paint::window(dark, cx.env().scale), ui)
-        .landing(find_popover::landing(ui));
+    let refined = crate::labs::refined_navigation(&ui.settings.labs);
+    let p = controls::settings_paint(
+        Paint::window_with(dark, cx.env().scale, refined).viewport(cx.window_size()),
+        ui,
+    )
+    .landing(find_popover::landing(ui));
+    #[cfg(hex_live_knobs)]
+    let p = knobs::paint(p, ui);
     // The native title bar takes the window's background and light/dark mode,
     // so its text and buttons stay readable while Labs › Appearance forces a
     // theme. winit repaints the frame from the OS theme on every settings
     // broadcast, so `match_title_bar` records this frame's theme and a window
     // subclass re-applies it after each one while a theme is forced.
     #[cfg(target_os = "windows")]
-    crate::windows::rune::match_title_bar(p.k.c.bg_deep, dark, cx.system_dark());
+    crate::windows::rune::match_title_bar(
+        if p.rows_v2 { p.k.c.page } else { p.k.c.bg_deep },
+        dark,
+        cx.system_dark(),
+    );
     // Menus and popovers mount above the page (rune-kit overlays).
     let mut layer = Vec::new();
     let (actions, body) = match ui.pane {
         _ if ui.labs_open => (
-            vec![labs::search_field(ui, p)],
+            labs::header_actions(ui, p),
             labs::page(ui, p, cx, &mut layer),
         ),
         Pane::General => (Vec::new(), general::pane(ui, p, &mut layer)),
+        Pane::Shortcuts => shortcuts::pane(ui, p),
         Pane::Output => (
             Vec::new(),
             output::pane(ui, p, cx.is_reduced_motion(), &mut layer),
@@ -1478,12 +1547,12 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::History => history::pane(ui, p, &mut layer),
         Pane::Meetings => meetings::pane(ui, p, &mut layer),
         #[cfg(hex_capture)]
-        Pane::Annotate => (
-            scrawl::header_actions(ui, p),
-            scrawl::pane(ui, p, &mut layer),
+        Pane::Annotate => (Vec::new(), capture::annotate_pane(ui, p, &mut layer)),
+        #[cfg(hex_capture)]
+        Pane::Capture => (
+            capture::header_actions(ui, p),
+            capture::pane(ui, p, &mut layer),
         ),
-        #[cfg(all(target_os = "macos", hex_capture))]
-        Pane::Screenshots => (Vec::new(), labs::screenshots::pane(ui, p)),
         Pane::VoiceFilter => (Vec::new(), fun::pane(ui, p)),
         Pane::HudLab => hud_lab::pane(ui, p),
         Pane::Activity => activity::pane(ui, p),
@@ -1495,44 +1564,26 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         && match ui.pane {
             Pane::Meetings => meetings::setup_shown(ui),
             #[cfg(hex_capture)]
-            Pane::Annotate => scrawl::setup_shown(ui),
+            Pane::Annotate => capture::annotate_setup_shown(ui),
+            #[cfg(hex_capture)]
+            Pane::Capture => capture::intro_shown(ui),
             _ => false,
         };
+    let margin = tune!(p, panel_pad, 8.0);
     let mut panel = col()
         .key("panel")
         .role("main")
         .grow(1.0)
         .shrink()
-        .mt(8.0)
-        .mr(8.0)
-        .mb(8.0)
-        .fill(p.k.c.bg_base)
+        .mt(margin)
+        .mr(margin)
+        .mb(margin)
+        .fill(tune!(p, panel_fill, surface, p.k.c.bg_base))
         .clip_soft(0.0);
     panel = controls::panel_surface(p, panel);
     if !setup {
         panel = panel
-            .child(pane_header(
-                p,
-                if ui.labs_open {
-                    tr("Labs")
-                } else {
-                    ui.pane.header_title(ui)
-                },
-                // A pane's views switch beside its title, in every pane.
-                if ui.labs_open {
-                    Some(labs::tabs(ui, p))
-                } else {
-                    match ui.pane {
-                        Pane::Meetings => meetings::view_switch(ui, p),
-                        #[cfg(hex_capture)]
-                        Pane::Annotate => scrawl::view_switch(ui, p),
-                        #[cfg(all(target_os = "macos", hex_capture))]
-                        Pane::Screenshots => scrawl::view_switch(ui, p),
-                        _ => None,
-                    }
-                },
-                actions,
-            ))
+            .child(sidebar::pane_header_for(ui, p, actions))
             .children((!p.rows_v2).then(|| pane_header_rule(p)));
     }
     // With no header, the setup screen's empty top still moves the window.
@@ -1547,13 +1598,19 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let window = row()
         .key("window")
         .role("none")
-        .fill(p.k.c.bg_deep)
+        .fill(tune!(
+            p,
+            window_fill,
+            surface,
+            if p.rows_v2 { p.k.c.page } else { p.k.c.bg_deep }
+        ))
         .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
         .child(sidebar(ui, p, cx))
         .child(panel);
     explainer::sync_reduced_motion(ui, cx);
     match ui.modal {
         Some(Modal::Picker) => layer.extend(picker::modal(ui, p)),
+        Some(Modal::RemoteDictation) => layer.extend(picker::remote::modal(ui, p)),
         Some(Modal::Explainer) => layer.extend(explainer::modal(ui, cx, p)),
         Some(Modal::SoundSets) => layer.extend(sound_sets::modal(ui, p)),
         Some(Modal::Vocabulary) => layer.extend(vocabulary::modal(ui, p)),
@@ -1572,11 +1629,15 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(first_run) = onboarding_kit::live::overlay(ui, p, cx.is_reduced_motion()) {
         layer.push(first_run);
     }
-    find_popover::layer(ui, p, cx.layout_size("window"), &mut layer);
+    find_popover::layer(ui, p, window_lifecycle::viewport_size(cx), &mut layer);
     // A file drag shows over everything else in the window, the first run
     // included.
     layer.extend(drop_transcribe::overlay(ui, p));
-    let root = rune_kit::root(window, layer).on_window_focus(window_focused);
+    #[cfg(hex_live_knobs)]
+    let root = knobs::root(ui, p, cx.window_size().0, window, layer);
+    #[cfg(not(hex_live_knobs))]
+    let root = rune_kit::root(window, layer);
+    let root = root.on_window_focus(window_focused);
     // The lab off leaves the window with no drop target at all.
     if drop_transcribe::on(ui) {
         drop_transcribe::drop_target(root)
@@ -1602,7 +1663,8 @@ fn window_focused(ui: &mut Ui, focused: bool, tx: &mut Tx) {
     // Screen Recording is often switched on in System Settings, so the
     // Annotate pane reads it again as soon as Hex comes back.
     #[cfg(hex_capture)]
-    if focused && ui.pane == Pane::Annotate && ui.platform.scrawl.is_some() {
+    if focused && matches!(ui.pane, Pane::Annotate | Pane::Capture) && ui.platform.scrawl.is_some()
+    {
         ui.ask(platform::PlatformRequest::Scrawl(
             platform::ScrawlRequest::Refresh,
         ));

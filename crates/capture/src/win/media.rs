@@ -4,6 +4,8 @@
 //! has one). Small BGRA copies made the same way are the keyframe candidates.
 //!
 //! Decoding (`frames`, `probe`, `export_audio`) goes through the Media Foundation source reader.
+//! Of those, only `frames` can decode on the GPU (`media_decode`), and only for full-size
+//! keyframes at several times; it decodes again in software if that fails.
 
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -62,6 +64,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{GUID, HSTRING, Interface};
 
+use super::closing::{Closing, FrameArrived, keep_process_mta};
 use crate::capture::{
     CANDIDATE_EDGE, CANDIDATE_EDGE_NO_VIDEO, FRAME_SAMPLE_INTERVAL, Sampler, capture_size,
 };
@@ -75,6 +78,8 @@ const FRAME_100NS: i64 = 10_000_000 / MAX_FPS as i64;
 
 /// Per-thread WinRT MTA guard so `RoInitialize` is called at most once per
 /// thread and balanced with `RoUninitialize` on thread exit (no refcount leak).
+/// Without the process's own hold on the apartment, leaving it could unload the
+/// DLLs behind cached WinRT factories, so then the thread's reference is kept.
 struct WinRtThreadGuard(bool);
 
 impl Drop for WinRtThreadGuard {
@@ -90,7 +95,7 @@ impl Drop for WinRtThreadGuard {
 thread_local! {
     static WINRT_THREAD: WinRtThreadGuard = {
         let ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        WinRtThreadGuard(ok)
+        WinRtThreadGuard(ok && keep_process_mta().is_ok())
     };
 }
 
@@ -123,11 +128,12 @@ fn qpc_100ns() -> i64 {
 // MARK: Recording
 
 struct Gpu {
+    /// First, so the projection closes before the device it wraps is released.
+    winrt: Closing<IDirect3DDevice>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
-    winrt: IDirect3DDevice,
 }
 
 impl Gpu {
@@ -157,11 +163,11 @@ impl Gpu {
         let winrt: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
         Ok(Self {
+            winrt: Closing(winrt),
             video_device: device.cast()?,
             video_context: context.cast()?,
             device,
             context,
-            winrt,
         })
     }
 
@@ -479,10 +485,12 @@ fn capture_source(target: &TargetInfo) -> Result<Source> {
     })
 }
 
+/// Fields drop in this order: the capture ends (session, handler, pool) before the textures and
+/// the device it draws with go.
 struct Recorder {
-    gpu: Gpu,
-    pool: Direct3D11CaptureFramePool,
-    _session: GraphicsCaptureSession,
+    _session: Closing<GraphicsCaptureSession>,
+    _arrived: Option<FrameArrived>,
+    pool: Closing<Direct3D11CaptureFramePool>,
     source: Source,
     pool_size: SizeInt32,
     /// The newest frame copied out of the frame pool: `(texture, tex_size, content_size, qpc_100ns)`.
@@ -491,6 +499,7 @@ struct Recorder {
     video: Option<(Scaler, Encoder)>,
     candidates: Scaler,
     out: (u32, u32),
+    gpu: Gpu,
 }
 
 impl Recorder {
@@ -498,20 +507,24 @@ impl Recorder {
         let gpu = Gpu::new()?;
         let source = capture_source(target)?;
         let pool_size = source.item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &gpu.winrt,
+        let pool = Closing(Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &*gpu.winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             pool_size,
-        )?;
+        )?);
         // Unpark the sampler thread as soon as WGC delivers a frame instead of
         // polling with an 8 ms sleep that quantizes to 15.625 ms (~21 fps cap).
         let sampler_thread = std::thread::current();
-        let _ = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-            sampler_thread.unpark();
-            Ok(())
-        }));
-        let session = pool.CreateCaptureSession(&source.item)?;
+        let arrived = FrameArrived::new(
+            &pool,
+            &TypedEventHandler::new(move |_, _| {
+                sampler_thread.unpark();
+                Ok(())
+            }),
+        )
+        .ok();
+        let session = Closing(pool.CreateCaptureSession(&source.item)?);
         let _ = session.SetIsCursorCaptureEnabled(true);
         // Windows 11 can drop the yellow capture border.
         let _ = session.SetIsBorderRequired(false);
@@ -541,9 +554,9 @@ impl Recorder {
         let candidates = Scaler::new(&gpu, input, cand.0, cand.1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
         session.StartCapture()?;
         Ok(Self {
-            gpu,
-            pool,
             _session: session,
+            _arrived: arrived,
+            pool,
             source,
             pool_size,
             latest: None,
@@ -551,6 +564,7 @@ impl Recorder {
             video,
             candidates,
             out,
+            gpu,
         })
     }
 
@@ -569,9 +583,9 @@ impl Recorder {
 
     /// Takes every waiting frame, keeping the newest. Returns its capture time if one arrived.
     fn pump(&mut self) -> Result<Option<i64>> {
-        let mut newest: Option<Direct3D11CaptureFrame> = None;
+        let mut newest: Option<Closing<Direct3D11CaptureFrame>> = None;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
-            newest = Some(frame);
+            newest = Some(Closing(frame));
         }
         let Some(frame) = newest else {
             return Ok(None);
@@ -602,15 +616,19 @@ impl Recorder {
         unsafe { self.gpu.context.CopyResource(&copy, &texture) };
         // Only the frame's content area is the window (a resized window leaves padding).
         self.latest = Some((copy, tex_size, size, time));
+        // Nothing may still hold the frame's texture when the frame closes or the pool resizes.
+        drop(texture);
+        drop(access);
+        drop(surface);
         drop(frame);
         if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
-            self.pool_size = content;
             self.pool.Recreate(
-                &self.gpu.winrt,
+                &*self.gpu.winrt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 content,
             )?;
+            self.pool_size = content;
         }
         Ok(Some(time))
     }
@@ -778,8 +796,10 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
     // Hold the last frame until the end, so the movie lasts as long as the capture.
     let _ = recorder.pump();
     let _ = recorder.encode(Some(qpc_100ns()));
-    let Recorder { video, .. } = recorder;
-    let (_, encoder) = video?;
+    let encoder = recorder.video.take().map(|(_, encoder)| encoder);
+    // The capture ends here, not after the movie is written.
+    drop(recorder);
+    let encoder = encoder?;
     if encoder.first.is_none() {
         record_failure("the screen capture recorded no frames".into());
         return None;
@@ -868,8 +888,13 @@ struct VideoReader {
 }
 
 impl VideoReader {
-    fn open(movie: &Path) -> Result<Self> {
-        let reader = reader(movie, true)?;
+    fn open(movie: &Path, hardware: bool) -> Result<Self> {
+        let reader = if hardware {
+            media_startup();
+            crate::win::media_decode::hardware_reader(movie)?
+        } else {
+            reader(movie, true)?
+        };
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -880,6 +905,9 @@ impl VideoReader {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(stream, None, &wanted)?;
+        }
+        if hardware {
+            crate::win::media_decode::keep_source_frame_times(&reader, stream)?;
         }
         let current = unsafe { reader.GetCurrentMediaType(stream) }?;
         let (width, height) = unpack(unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE) }?);
@@ -1096,7 +1124,35 @@ fn shrink_to_edge(frame: Decoded, max_edge: u32) -> Decoded {
 }
 
 pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<RgbaFrame>> {
-    let video = VideoReader::open(movie)?;
+    // Only full-size keyframes at several times are measured to be faster on the GPU; small
+    // frames, single frames and dense sampling stay on the software decoder.
+    if let FrameTimes::At(at) = times
+        && at.len() > 1
+        && max_edge == 0
+    {
+        match frames_with(movie, &times, max_edge, true) {
+            Ok(frames) if frames.len() == at.len() => return Ok(frames),
+            Ok(frames) => scrawl_log(format!(
+                "Hardware video decoding returned {} of {} frames, decoding in software",
+                frames.len(),
+                at.len()
+            )),
+            Err(error) => scrawl_log(format!(
+                "Hardware video decoding failed, decoding in software: {}",
+                error.root_cause()
+            )),
+        }
+    }
+    frames_with(movie, &times, max_edge, false)
+}
+
+fn frames_with(
+    movie: &Path,
+    times: &FrameTimes,
+    max_edge: u32,
+    hardware: bool,
+) -> Result<Vec<RgbaFrame>> {
+    let video = VideoReader::open(movie, hardware)?;
     let (requested, sampled): (Vec<u64>, bool) = match times {
         FrameTimes::At(times) => {
             if times.is_empty() {
@@ -1106,7 +1162,7 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
         }
         FrameTimes::Every(ms) => (
             (0..video.duration_ms.max(1))
-                .step_by(ms.max(1) as usize)
+                .step_by((*ms).max(1) as usize)
                 .collect(),
             true,
         ),
