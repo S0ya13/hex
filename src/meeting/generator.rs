@@ -97,7 +97,12 @@ fn writer() -> Result<Writer, String> {
     decide(
         crate::app_settings::meeting_summaries(),
         on_this_mac,
-        crate::desktop::opencode_service::running,
+        // Fork: a model the Claude Code CLI runs needs no OpenCode service.
+        || {
+            summary_model()
+                .is_some_and(|model| crate::dictation::processor::claude_cli::handles(&model))
+                || crate::desktop::opencode_service::running()
+        },
     )
 }
 

@@ -12,6 +12,7 @@ use crate::dictation::numbers::numbers_only;
 use crate::dictation::text_replacements::ReplacementSet;
 use crate::dictation::vocabulary::VocabularyEntry;
 
+pub(crate) mod claude_cli;
 mod generation;
 mod processed;
 mod short_rewrite;
@@ -1372,6 +1373,10 @@ fn generate_cancellable(
     deadline: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Generated> {
+    // Fork: `claude-agent/*` runs the Claude Code CLI, without OpenCode.
+    if let Some(model) = model.filter(|model| claude_cli::handles(model)) {
+        return claude_cli::generate(prompt, model, deadline, cancelled);
+    }
     let started = Instant::now();
     let service = generation_service(started, deadline, cancelled)?;
     generate_with_candidates(
